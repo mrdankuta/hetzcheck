@@ -13,20 +13,53 @@ available — in the console (with a large green banner) and, optionally, via
 
 ## How availability is detected (no resources created)
 
-Hetzner does not expose a single boolean "available" flag on a server type, and
-there is no "dry-run" for server creation. The correct, side-effect-free way to
-check availability is the [`/datacenters`](https://docs.hetzner.cloud/#datacenters)
-endpoint: every datacenter reports which server types are currently
-`available` for creation.
+Every [server type](https://docs.hetzner.cloud/reference/cloud#tag/server-types)
+returned by `GET /v1/server_types` lists the locations that offer it, each with
+an `available` flag:
 
-This project:
+```json
+{
+  "name": "cx33",
+  "locations": [
+    { "id": 1, "name": "fsn1", "available": true,  "recommended": true,  "deprecation": null },
+    { "id": 2, "name": "nbg1", "available": false, "recommended": false, "deprecation": null }
+  ]
+}
+```
 
-1. Resolves the server type name (`cx33`) to its numeric id via
-   [`/server_types`](https://docs.hetzner.cloud/#server-types).
-2. Fetches all datacenters and, for the datacenters belonging to your chosen
-   locations, checks whether the `cx33` id is present in `server_types.available`.
+(Trimmed, with illustrative values.)
 
-No servers are ever created, so you are never billed for this check.
+The monitor matches your `SERVER_TYPES` by name and reports the `LOCATIONS`
+where `available` is `true`. Hetzner describes the flag as an indicator only,
+not a guarantee, so creating a server can still fail.
+
+Checking availability creates no servers, so it costs nothing.
+
+The list is fetched again on every check, following pagination (at most 50
+types per page).
+
+## Hetzner API changes (2026)
+
+Older versions of this project used `GET /v1/datacenters`, which Hetzner has
+removed. Those versions fail every check with `HTTP 410` and
+`code: deprecated_api_endpoint`. Update to the current `main` to fix this.
+
+| Date        | Change |
+| ----------- | ------ |
+| 1 Apr 2026  | `server_types.locations[].available` and `.recommended` added. The `server_types` and `recommendation` fields on datacenters deprecated. |
+| 2 Jun 2026  | `GET /v1/datacenters` and `GET /v1/datacenters/{id}` deprecated. |
+| 1 Oct 2026  | Both datacenter endpoints return `HTTP 410 Gone`. |
+
+What this means for the monitor:
+
+|                        | Before | Now |
+| ---------------------- | ------ | --- |
+| Requests for availability | `GET /server_types` and `GET /datacenters` | `GET /server_types` |
+| Availability field     | `datacenter.server_types.available` (list of type ids) | `server_type.locations[].available` (boolean) |
+| Matching               | Type name → id → datacenter lists | Type name → its own locations |
+
+See the [Hetzner Cloud changelog](https://docs.hetzner.cloud/changelog) for
+the announcements.
 
 ## Requirements
 
@@ -217,7 +250,7 @@ All configuration lives in `.env` (see `.env.example`):
 | `PROVISION_DRY_RUN`      | no       | `false`            | When `true`, log what would be created without calling `POST /servers`. |
 
 > Watching several server types adds **no extra API requests** — one
-> `/datacenters` call per cycle covers all of them. Each type is tracked
+> `/server_types` fetch per cycle covers all of them. Each type is tracked
 > independently, so you get one Telegram message per type when it appears.
 
 ## Auto-provisioning (optional)
@@ -245,9 +278,14 @@ remaining types:
   confirm the target type/location/name look right.
 
 GitHub Actions wiring: set `PROVISION_ENABLED`, `PROVISION_IMAGE`,
-`PROVISION_NAME_PREFIX` as Variables and `PROVISION_SSH_KEYS` as a Secret
+`PROVISION_NAME_PREFIX`, `PROVISION_DRY_RUN` as Variables and
+`PROVISION_SSH_KEYS` as a Secret
 (see `.github/workflows/monitor.yml`). Your `API_TOKEN` secret must be the
 Read & Write token.
+
+> **Note:** if `PROVISION_DRY_RUN` is set as both a Variable and a Secret, the
+> Variable wins. On a public repository the workflow logs are public too,
+> including a new server's name, id and IP.
 
 ## Example output
 

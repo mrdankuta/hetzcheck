@@ -45,6 +45,7 @@ interface ServerType {
 
 interface ServerTypesResponse {
   server_types: ServerType[];
+  meta: { pagination: { next_page: number | null } };
 }
 
 /** Human-friendly, currency-aware specs for a server type. */
@@ -116,7 +117,7 @@ interface CreateServerResponse {
 export class HetznerClient {
   private readonly http: AxiosInstance;
 
-  /** Cache of server type name (lowercase) -> full server type object. */
+  /** Latest fetch, by lowercase name. Read by getSpec() only. */
   private cachedServerTypes: Map<string, ServerType> | null = null;
 
   constructor(apiToken: string) {
@@ -131,42 +132,51 @@ export class HetznerClient {
   }
 
   /**
-   * Resolves and caches the requested server types
-   * (availability + specs + prices).
+   * Fetches every page of /server_types and replaces the cached snapshot.
+   * Never skipped: the response carries live availability.
+   */
+  private async fetchServerTypes(): Promise<Map<string, ServerType>> {
+    const map = new Map<string, ServerType>();
+
+    try {
+      let page: number | null = 1;
+
+      while (page !== null) {
+        const response: { data: ServerTypesResponse } =
+          await this.http.get<ServerTypesResponse>('/server_types', {
+            params: { page, per_page: 50 },
+          });
+
+        for (const type of response.data.server_types) {
+          map.set(type.name.toLowerCase(), type);
+        }
+
+        page = response.data.meta.pagination.next_page;
+      }
+    } catch (error) {
+      throw this.toApiError(error);
+    }
+
+    this.cachedServerTypes = map;
+    return map;
+  }
+
+  /**
+   * Resolves the requested server types (availability + specs + prices)
+   * from a fresh fetch.
    *
    * Throws if any requested name is unknown.
    */
   private async resolveServerTypes(
     serverTypeNames: string[],
   ): Promise<Map<string, ServerType>> {
-    if (this.cachedServerTypes === null) {
-      try {
-        const { data } = await this.http.get<ServerTypesResponse>(
-          '/server_types',
-          {
-            params: {
-              per_page: 100,
-            },
-          },
-        );
-
-        const map = new Map<string, ServerType>();
-
-        for (const type of data.server_types) {
-          map.set(type.name.toLowerCase(), type);
-        }
-
-        this.cachedServerTypes = map;
-      } catch (error) {
-        throw this.toApiError(error);
-      }
-    }
+    const serverTypes = await this.fetchServerTypes();
 
     const result = new Map<string, ServerType>();
     const unknown: string[] = [];
 
     for (const name of serverTypeNames) {
-      const type = this.cachedServerTypes.get(name.toLowerCase());
+      const type = serverTypes.get(name.toLowerCase());
 
       if (type === undefined) {
         unknown.push(name);
@@ -176,7 +186,7 @@ export class HetznerClient {
     }
 
     if (unknown.length > 0) {
-      const known = Array.from(this.cachedServerTypes.keys())
+      const known = Array.from(serverTypes.keys())
         .sort()
         .join(', ');
 
@@ -240,9 +250,7 @@ export class HetznerClient {
    *
    * No `/datacenters` request is required.
    *
-   * Because resolveServerTypes() caches the complete `/server_types`
-   * response, checking multiple server types does not require one API call
-   * per type.
+   * One fetch per check covers all requested types.
    */
   async getAvailability(
     serverTypeNames: string[],
